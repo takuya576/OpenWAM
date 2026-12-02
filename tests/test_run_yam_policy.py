@@ -277,6 +277,24 @@ def test_closed_loop_dir_outside_the_checkpoint_root_or_unreported():
     assert ryp.closed_loop_dir(None) == Path("outputs/eval_out/unlinked/closed_loop")
 
 
+def test_closed_loop_dir_follows_a_run_linked_to_another_disk(tmp_path, monkeypatch):
+    root = tmp_path / "repo" / "outputs" / "openwam_checkpoints"
+    disk = tmp_path / "disk"
+    (disk / "linked_run" / "t0").mkdir(parents=True)
+    (disk / "t1").mkdir()
+    (root / "run").mkdir(parents=True)
+    (root / "linked_run").symlink_to(disk / "linked_run")
+    (root / "run" / "t1").symlink_to(disk / "t1")
+    monkeypatch.chdir(tmp_path / "repo")
+    # the policy server reports the weights by their real path
+    assert ryp.closed_loop_dir(str(disk / "linked_run" / "t0" / "step_9.safetensors")) == Path(
+        "outputs/eval_out/linked_run/t0/step_9/closed_loop"
+    )
+    assert ryp.closed_loop_dir(str(disk / "t1" / "step_9.safetensors")) == Path(
+        "outputs/eval_out/run/t1/step_9/closed_loop"
+    )
+
+
 def test_next_episode_and_success_tally_read_the_ep_files(tmp_path):
     assert ryp.next_episode(tmp_path / "missing") == 0
     for name, success in (("ep0", True), ("ep2", False), ("ep3", None), ("ep10", True)):

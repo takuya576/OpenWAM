@@ -169,3 +169,24 @@ def test_eval_dir_mirrors_the_checkpoint_dir_under_eval_out():
     assert script.eval_dir(Path("/elsewhere/my_run"), "step_9.safetensors") == (
         outputs / "eval_out" / "my_run" / "step_9" / "open_loop"
     )
+
+
+def test_eval_dir_follows_a_run_linked_to_another_disk(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "open_loop_eval_script", Path(__file__).resolve().parents[1] / "scripts" / "open_loop_eval.py"
+    )
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    repo, disk = tmp_path / "repo", tmp_path / "disk"
+    root = repo / "outputs" / "openwam_checkpoints"
+    (disk / "linked_run" / "t0").mkdir(parents=True)
+    root.mkdir(parents=True)
+    (root / "linked_run").symlink_to(disk / "linked_run")
+    monkeypatch.setattr(script, "PROJECT_ROOT", repo)
+    expected = repo / "outputs" / "eval_out" / "linked_run" / "t0" / "step_9" / "open_loop"
+    # given through the link, or by the real path
+    assert script.eval_dir(root / "linked_run" / "t0", "step_9.safetensors") == expected
+    assert script.eval_dir(disk / "linked_run" / "t0", "step_9.safetensors") == expected

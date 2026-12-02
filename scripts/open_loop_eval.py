@@ -56,12 +56,26 @@ def eval_dir(ckpt_dir: Path, ckpt_name: str) -> Path:
     """outputs/eval_out/<ckpt_dir under outputs/openwam_checkpoints>/<checkpoint>/open_loop.
 
     A checkpoint dir outside outputs/openwam_checkpoints is filed by its own name.
-    scripts/run_yam_policy.py's rollout_dir applies the same rule for closed_loop/.
+    scripts/run_yam_policy.py's closed_loop_dir applies the same rule for closed_loop/.
     """
-    root = (PROJECT_ROOT / "outputs" / "openwam_checkpoints").resolve()
-    run = ckpt_dir.resolve()
-    run = run.relative_to(root) if run.is_relative_to(root) else Path(run.name)
+    run = run_under((PROJECT_ROOT / "outputs" / "openwam_checkpoints").resolve(), ckpt_dir.resolve())
     return PROJECT_ROOT / "outputs" / "eval_out" / run / Path(ckpt_name).stem / "open_loop"
+
+
+def run_under(root: Path, run: Path) -> Path:
+    """A resolved checkpoint dir as its path under the resolved checkpoint ``root``.
+
+    A run (or one of its launch-time dirs) may be a link to another disk, so the links under
+    ``root`` are followed to find it. A dir that lies elsewhere is filed by its own name.
+    Same rule as scripts/run_yam_policy.py, which stands alone and so carries its own copy.
+    """
+    if run.is_relative_to(root):
+        return run.relative_to(root)
+    for pattern in ("*", "*/*"):
+        for link in sorted(root.glob(pattern)):
+            if link.is_symlink() and run.is_relative_to(target := link.resolve()):
+                return link.relative_to(root) / run.relative_to(target)
+    return Path(run.name)
 
 
 def _episode_range(spec) -> list[int]:

@@ -1099,6 +1099,22 @@ def parse_args(argv=None) -> argparse.Namespace:
     return args
 
 
+def run_under(root: Path, run: Path) -> Path:
+    """A resolved checkpoint dir as its path under the resolved checkpoint ``root``.
+
+    A run (or one of its launch-time dirs) may be a link to another disk, and the policy server
+    reports the weights by their real path, so the links under ``root`` are followed to find it.
+    A dir that lies elsewhere is filed by its own name. Same rule as scripts/open_loop_eval.py.
+    """
+    if run.is_relative_to(root):
+        return run.relative_to(root)
+    for pattern in ("*", "*/*"):
+        for link in sorted(root.glob(pattern)):
+            if link.is_symlink() and run.is_relative_to(target := link.resolve()):
+                return link.relative_to(root) / run.relative_to(target)
+    return Path(run.name)
+
+
 def closed_loop_dir(checkpoint: Optional[str]) -> Path:
     """outputs/eval_out/<run>/<checkpoint>/closed_loop for the weights file the policy server loaded.
 
@@ -1109,8 +1125,7 @@ def closed_loop_dir(checkpoint: Optional[str]) -> Path:
     if not checkpoint:
         return Path("outputs/eval_out/unlinked/closed_loop")
     weights = Path(checkpoint).resolve()
-    root = Path("outputs/openwam_checkpoints").resolve()
-    run = weights.parent.relative_to(root) if weights.parent.is_relative_to(root) else Path(weights.parent.name)
+    run = run_under(Path("outputs/openwam_checkpoints").resolve(), weights.parent)
     return Path("outputs/eval_out") / run / weights.stem / "closed_loop"
 
 

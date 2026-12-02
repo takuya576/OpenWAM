@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ──────────────────────────────────────────────────────────────
-# insert_tube α fine-tune (no alignment loss): episodes 0-49 train (and fit the
+# insert_tube α fine-tune: episodes 0-49 train (and fit the
 # normalization stats), 50-54 are held out for open-loop eval
 # (configs/dataloader/yam_insert_tube.yaml).
 #
@@ -24,8 +24,15 @@
 #       training.batch_size=8 training.gradient_accumulation_steps=16 \
 #       training.max_steps=18048 training.save_steps=4512
 #
-# Checkpoints: outputs/openwam_checkpoints/insert_tube_n50[_delta][_lora]/<launch time>/
-# wandb run:   insert_tube_n50[_delta][_lora]_<launch time>
+# GAE_ALIGN=1 (pointwise GAE alignment, docs/gae_alignment.md) and RGF=1 (Relational Geometry
+# Forcing, docs/rgf_baseline.md) add an alignment loss exactly as in scripts/train_hang_ring.sh,
+# with the same variables (GAE_LAYER / GAE_LOSS / GAE_WEIGHT / GAE_CACHE, RGF_LAYER / RGF_WEIGHT /
+# RGF_TEACHER / RGF_CACHE) and run-name suffixes (_gae<layer><loss>, _rgf<layer>[<teacher>]). The
+# caches default to assets/gae_cache/insert_tube and assets/rgf_cache/insert_tube_<teacher>
+# (scripts/geometry/gae_cache.py, rgf_cache.py). RUN_SUFFIX is appended to the run name as given.
+#
+# Checkpoints: outputs/openwam_checkpoints/insert_tube_n50[_delta][_lora][_gae...|_rgf...]/<launch time>/
+# wandb run:   insert_tube_n50[_delta][_lora][_gae...|_rgf...]_<launch time>
 #
 # Usage:
 #   bash scripts/train_insert_tube.sh
@@ -60,6 +67,49 @@ if [[ "${DELTA:-1}" == "1" ]]; then
     delta_args=('dataloader.delta_action_dims=["0-5","7-12"]')
 fi
 if [[ "${LORA:-0}" == "1" ]]; then run_name+="_lora"; fi
+gae_args=()
+if [[ "${GAE_ALIGN:-0}" == "1" ]]; then
+    GAE_CACHE="${GAE_CACHE:-$PWD/assets/gae_cache/insert_tube}"
+    if [[ ! -f "${GAE_CACHE}/meta.json" ]]; then
+        echo "GAE_ALIGN=1: no GAE cache at ${GAE_CACHE} (run scripts/geometry/gae_cache.py first)" >&2
+        exit 1
+    fi
+    gae_args=(
+        training.gae_align.enabled=true
+        "training.gae_align.layer=${GAE_LAYER:-15}"
+        "training.gae_align.loss=${GAE_LOSS:-cosine}"
+        "training.gae_align.weight=${GAE_WEIGHT:-0.5}"
+        "dataloader.gae_cache_dir=${GAE_CACHE}"
+    )
+    run_name+="_gae${GAE_LAYER:-15}${GAE_LOSS:-cosine}"
+fi
+rgf_args=()
+if [[ "${RGF:-0}" == "1" ]]; then
+    if [[ "${GAE_ALIGN:-0}" == "1" ]]; then
+        echo "RGF=1 and GAE_ALIGN=1 cannot be combined" >&2
+        exit 1
+    fi
+    RGF_TEACHER="${RGF_TEACHER:-da3}"
+    RGF_CACHE="${RGF_CACHE:-$PWD/assets/rgf_cache/insert_tube_${RGF_TEACHER}}"
+    if [[ ! -f "${RGF_CACHE}/meta.json" ]]; then
+        echo "RGF=1: no teacher cache at ${RGF_CACHE} (run scripts/geometry/rgf_cache.py first)" >&2
+        exit 1
+    fi
+    cache_teacher=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['teacher'])" "${RGF_CACHE}/meta.json")
+    if [[ "${cache_teacher}" != "${RGF_TEACHER}" ]]; then
+        echo "RGF=1: RGF_TEACHER=${RGF_TEACHER} but ${RGF_CACHE} holds ${cache_teacher} features" >&2
+        exit 1
+    fi
+    rgf_args=(
+        training.rgf.enabled=true
+        "training.rgf.layer=${RGF_LAYER:-15}"
+        "training.rgf.weight=${RGF_WEIGHT:-0.5}"
+        "dataloader.rgf_cache_dir=${RGF_CACHE}"
+    )
+    run_name+="_rgf${RGF_LAYER:-15}"
+    if [[ "${RGF_TEACHER}" != "da3" ]]; then run_name+="${RGF_TEACHER}"; fi
+fi
+run_name+="${RUN_SUFFIX:-}"
 
 if [[ "${WAIT_FOR_GPUS:-0}" == "1" ]]; then
     echo "[$(date '+%F %T')] waiting until no other compute process is on the GPUs..."
@@ -90,4 +140,6 @@ bash scripts/train.sh \
     training.save_steps=2256 \
     training.keep_last_k_ckpts=4 \
     ${lora_args[@]+"${lora_args[@]}"} \
+    ${gae_args[@]+"${gae_args[@]}"} \
+    ${rgf_args[@]+"${rgf_args[@]}"} \
     "$@"
