@@ -129,7 +129,10 @@ def _build_accelerator(cfg: DictConfig):
     """
     import accelerate
 
-    from openwam.train.utils.runtime_tuning import apply_deepspeed_runtime_settings
+    from openwam.train.utils.runtime_tuning import (
+        apply_deepspeed_runtime_settings,
+        install_deepspeed_hook_count_cache,
+    )
 
     t = cfg.training
     grad_accum = int(t.gradient_accumulation_steps)
@@ -148,6 +151,8 @@ def _build_accelerator(cfg: DictConfig):
     )
     # Opt-in scheduling-only settings (OPENWAM_DS_TIMER_NOSYNC, OPENWAM_DS_OVERLAP_COMM).
     apply_deepspeed_runtime_settings(plugin.deepspeed_config)
+    # Opt-in (OPENWAM_DS_HOOK_COUNT_CACHE): the ZeRO gradient hooks count the used parameters once per backward.
+    install_deepspeed_hook_count_cache()
 
     return accelerate.Accelerator(
         gradient_accumulation_steps=grad_accum,

@@ -1,0 +1,19 @@
+# ranking_block_size: "Arrange the three blocks on the blue pad from right to left in descending order of size."
+# 60 YAM episodes (0-59) at 30 fps; as in hang_ring only the right arm moves.
+#
+# All 60 episodes train the model and fit the normalization stats (auto-built as
+# meta/yam_normalization_stats_train_0-60[_delta32].npy). No episode is held out,
+# so there is no val split and no open-loop evaluation set. Everything else is
+# yam.yaml's. Delta arm actions are opted into at launch
+# (dataloader.delta_action_dims=["0-5","7-12"]), as in the hang_ring runs.
+#
+# scripts/train_ranking_block_size.sh passes dataloader.dataset_dir for the
+# checkout it runs from, so the path below only matters for other entry points.
+defaults:
+  - yam
+  - _self_
+
+dataset_dir: /mnt/ssd_8tb_wd_black/takuya/OpenWAM/assets/datasets/ranking_block_size
+
+splits:
+  train: "0:60"

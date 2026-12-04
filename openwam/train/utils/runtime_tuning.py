@@ -8,6 +8,12 @@
 - ``OPENWAM_DS_OVERLAP_COMM=1``: ZeRO-2 ``overlap_comm`` (off by default in
   DeepSpeed): the gradient bucket all-reduces run on DeepSpeed's reduction stream
   instead of the compute stream; same buckets, same collectives, same sums.
+- ``OPENWAM_DS_HOOK_COUNT_CACHE=1``: DeepSpeed's ZeRO-1/2 gradient hook (0.18.5) calls
+  ``count_used_parameters_in_backward`` over every trainable tensor each time one
+  tensor's gradient arrives, so a backward costs O(N^2) Python steps for N trainable
+  tensors, with the GPUs idle meanwhile. The count depends only on the autograd graph
+  task and the parameter list, so it is computed once per graph task and reused;
+  DeepSpeed receives the same number at every call.
 - ``OPENWAM_GC_FREEZE=1``: after steps 1, 2 and 4, collect once and move the
   surviving objects into the cyclic GC's permanent generation, on every rank at the
   same step. Otherwise the long-lived objects built in the first steps
@@ -52,6 +58,51 @@ def apply_deepspeed_runtime_settings(ds_config: dict) -> None:
         ds_config.get("timers"),
         ds_config.get("zero_optimization", {}).get("overlap_comm"),
     )
+
+
+_HOOK_COUNT_CACHE_MAX = 64  # graph tasks kept; reentrant checkpointing opens one task per checkpointed block
+
+
+def install_deepspeed_hook_count_cache() -> None:
+    """Make the ZeRO-1/2 gradient hooks count the participating parameters once per graph task.
+
+    ``count_used_parameters_in_backward(parameters)`` returns how many of ``parameters`` have a gradient node the
+    autograd engine will execute in the current graph task. The engine fixes that node set when the task starts,
+    so every call inside one task with the same list returns the same number. The cache key is the task id (unique
+    per ``backward`` / ``autograd.grad`` call, including the nested calls of reentrant checkpointing) and the list.
+    """
+    if not _on("OPENWAM_DS_HOOK_COUNT_CACHE"):
+        return
+    try:
+        import torch
+        from deepspeed.runtime.zero import stage_1_and_2
+    except Exception as exc:  # best effort: training is unchanged without the cache
+        logger.warning("OPENWAM_DS_HOOK_COUNT_CACHE skipped: %s", exc)
+        return
+    original = getattr(stage_1_and_2, "count_used_parameters_in_backward", None)
+    if original is None or not hasattr(torch._C, "_current_graph_task_id"):
+        logger.warning("OPENWAM_DS_HOOK_COUNT_CACHE skipped: this DeepSpeed / PyTorch has no per-task parameter count")
+        return
+    if getattr(original, "_openwam_cached", False):
+        return
+
+    counts: dict = {}
+
+    def count_used_parameters_in_backward(parameters):
+        task_id = torch._C._current_graph_task_id()
+        if task_id == -1:  # outside a backward: the original raises
+            return original(parameters)
+        key = (task_id, id(parameters), len(parameters))
+        count = counts.get(key)
+        if count is None:
+            if len(counts) >= _HOOK_COUNT_CACHE_MAX:
+                counts.clear()
+            count = counts[key] = original(parameters)
+        return count
+
+    count_used_parameters_in_backward._openwam_cached = True
+    stage_1_and_2.count_used_parameters_in_backward = count_used_parameters_in_backward
+    logger.info("DeepSpeed ZeRO-1/2 gradient hooks: participating-parameter count cached per graph task")
 
 
 def maybe_freeze_gc(global_step: int) -> None:
