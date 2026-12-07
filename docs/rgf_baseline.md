@@ -4,6 +4,9 @@ A re-implementation of *Relational Geometry Forcing for World Action Models* (ar
 Section 3.2 and Appendix A.2) for OpenWAM. It is a training-only auxiliary loss used as a published
 baseline next to our pointwise GAE alignment (`docs/gae_alignment.md`). Nothing changes at deployment.
 
+An optional fourth term on frame-to-frame differences, which is not in the paper, is described under
+[Motion term](#motion-term-extension-not-in-the-paper). It is off unless switched on.
+
 ![Architecture of RGF with the GAE teacher](rgf_gae_overview.png)
 
 The figure shows the run with the GAE teacher; with VGGT or DA3 only the teacher and the width of its
@@ -78,6 +81,14 @@ Runs are named `hang_ring_n50_delta_lora_rgf15` (DA3), `hang_ring_n50_delta_lora
 `hang_ring_n50_delta_lora_rgf15gae` (GAE). The script refuses a cache whose `meta.json` names a different teacher.
 Logged: `train/loss_rgf` (the unweighted sum of the three terms) and `train/loss_rgf_intra`, `_cross`, `_temporal`.
 
+With the motion term (any task script that has `RGF=1`; same cache):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 LORA=1 RGF=1 RGF_TEACHER=gae RGF_MOTION=1 bash scripts/train_stack_blocks.sh
+```
+
+This run is named `stack_blocks_n60_delta_lora_rgf15gae_motion` and also logs `train/loss_rgf_motion`.
+
 Cache size for `hang_ring`: `(T, 120, D)` + `(T, 3, D)` float16 per episode, D = 3072 (DA3, 12 GB), 2048
 (VGGT, about 8 GB) or 64 (GAE, 254 MB).
 
@@ -95,20 +106,112 @@ Cache size for `hang_ring`: `(T, 120, D)` + `(T, 3, D)` float16 per episode, D =
   VGGT's own "crop" mode: 640×480 → 518×392, bicubic, then [0, 1]. On GPU it runs in bf16, as the VGGT README
   advises for compute capability 8 and up.
 
+## Motion term (extension, not in the paper)
+
+`training.rgf.w_motion` adds a fourth term that matches how the tokens **change** between adjacent latent
+frames, instead of what they are in each frame. The idea of aligning frame differences is the Motion
+Alignment of 4D-WAM (arXiv 2608.08023); here it is put in RGF's relational form, on the same teacher cache.
+
+For every camera view and every pair of adjacent latent frames t → t+1 (rows +0 → +16 and +16 → +32):
+
+1. L2-normalise each token (student: after `g_vid`; teacher: the cached features).
+2. Difference at the same token position: `d_i = x̂_{t+1,i} − x̂_{t,i}`.
+3. Remove the view's mean difference: `d_i ← d_i − mean_k d_k` (`motion_center`, on by default).
+4. Cosine relation matrix of the differences, `R_ij = cos(d_i, d_j)`.
+5. Huber loss between the student's and the teacher's matrix, diagonal excluded; mean over views, frame
+   pairs whose two frames are both inside the episode, and samples.
+
+    loss = video + action + 0.5 · (w_intra·L_intra + w_cross·L_cross + w_temporal·L_temporal + w_motion·L_motion)
+
+The term is an opt-in switch of every task script that has `RGF=1`. It needs no new cache.
+
+| Switch | What is trained | Weights | Run-name suffix |
+|---|---|---|---|
+| unset or `RGF_MOTION=0` | RGF as before | `w_motion=0` | none |
+| `RGF_MOTION=1` | RGF **plus** the motion term | `w_motion=1`, others unchanged | `_motion` |
+| `RGF_MOTION=only` | the motion term **instead of** the per-frame video terms | `w_motion=1`, `w_intra=0`, `w_cross=0` | `_motiononly` |
+
+`RGF_MOTION_WEIGHT` sets `w_motion` (default 1.0). From Hydra: `training.rgf.w_motion`, `training.rgf.motion_center`.
+
+- **Off means unchanged.** With `w_motion=0` the motion code is not run, and the three RGF terms are computed
+  by the same statements as before.
+- **On, the three RGF terms are still computed as before**; the motion term is computed next to them. For it
+  the video head is evaluated a second time in float32 (`apply_head_fp32`): a bf16 output keeps 8 significant
+  bits, which is a visible part of a frame-to-frame difference.
+- A term with weight 0 is still computed and logged (`train/loss_rgf_intra`, `_cross`), so an `only` run shows
+  whether the per-frame relations appear without being trained. `loss_rgf` is the weighted sum of the terms.
+
+### What the teacher's differences look like
+
+Measured on `assets/rgf_cache/stack_blocks_gae`, training episodes, 4 windows per episode (4 Dec 2026):
+
+| | head | left wrist | right wrist |
+|---|---|---|---|
+| size of a 16-step difference, relative to the token norm | 0.25 | 0.10 | 0.40 |
+| share of its energy that is one shift common to the whole view | 0.31 | 0.39 | 0.44 |
+| spread of the difference relations, uncentred → centred | 0.23 → 0.30 | 0.21 → 0.31 | 0.22 → 0.33 |
+| same matrix from rows (s, s+16) and (s+1, s+17): correlation of the entries | 0.86 | 0.84 | 0.91 |
+| the same check for the per-frame relations (rows s+16, s+17) | 0.998 | 1.000 | 0.997 |
+
+- **Centring.** A third or more of the difference energy is a shift shared by all tokens of a view. In the
+  static head view nothing global moves, so this is the single-frame teacher's drift between frames. Uncentred,
+  it gives every pair a relation near 0.4 and narrows the structure; hence step 3.
+- **The target is noisier than RGF's.** One frame later the matrix correlates 0.84–0.91 with itself, against
+  0.998 for the per-frame relations, and 0.78 in the windows where the view changes least. The motion loss
+  therefore cannot fall as far below its trivial floor as the intra term does.
+- **No cross-view counterpart.** Relations between the differences of two views have mean 0.000 and spread
+  0.133; random 64-d vectors give 0.125. The per-view GAE teacher has no cross-view motion signal, so the term
+  is intra-view only. In an `only` run the cross-view relations are not trained at all.
+- **Trivial floors** (`rgf_trivial_floors.py`): relation mean −0.03, spread 0.31, floor of one constant
+  relation per matrix 0.0485 (intra 0.0401, cross 0.0225, temporal 0.0003). Read `loss_rgf_motion` against 0.0485.
+
+### Differences from 4D-WAM's Motion Alignment
+
+| Point | 4D-WAM | Here |
+|---|---|---|
+| What is compared | each token's difference with the teacher's, cosine distance, through a frozen teacher projector | relation matrices of the differences (RGF's form), so no shared feature space is needed |
+| Teacher | Trace Anything (frames encoded jointly) | GAE, each frame on its own; hence the centring |
+| Frames | "adjacent frames"; the mapping to latent frames is not stated | adjacent latent frames, 16 steps apart, the cache rows RGF uses |
+| Layer, weight | block 20, "below 0.1" | block 15, λ = 0.5, as in our RGF runs |
+| Destination alignment | second objective | not implemented |
+
+### What has been checked for the motion term (4 Dec 2026, 8 × L40S server)
+
+- **Tests** (`tests/test_rgf_align.py`):
+  - the loss is zero under a rotation and a scale of the feature space, and positive for a student whose
+    per-frame relations are all correct but whose frames are rotated differently, which the intra and cross
+    terms cannot see;
+  - values match a hand computation in both Huber branches; centring removes a shift common to the view;
+  - a frame pair counts only if both frames are valid;
+  - end to end on a tiny architecture in the three modes: the total is `video + action + 0.5 · rgf`, and
+    switching the motion term on leaves the video, action, intra, cross and temporal values bit-identical.
+- **Smoke run**, 4 GPUs, 64 micro-steps at the full learning rate, `RGF_MOTION=only`, no checkpoint:
+  - `loss = video + action + 0.5 · (motion + temporal)` holds in the logged values;
+  - the motion loss starts at 0.0466, just under the trivial floor 0.0485, and is 0.0428 after 4 updates;
+  - the gradient norm at the first update is 3.73, against 3.73 for the control run and 3.79 for plain RGF
+    at the same step; 2.7 s per micro-step and 34 GB per GPU, as without the term.
+- **Full run** `stack_blocks_n60_delta_lora_rgf15gae_motion` (`RGF_MOTION=1`): its saved `config.yaml` differs
+  from that of `stack_blocks_n60_delta_lora_rgf15gae` only in the run name and the two motion keys, and at
+  micro-steps 1 and 16 its video, action, intra, cross and temporal losses equal that run's to the four
+  digits logged.
+
+Not checked: any effect on imagination, open-loop error or task success.
+
 ## Code
 
 | File | Change |
 |---|---|
-| `openwam/model/rgf_align.py` | New. Config, cache reader, heads, the three terms |
+| `openwam/model/rgf_align.py` | New. Config, cache reader, heads, the three terms; `rgf_motion_loss` for the motion term |
 | `scripts/geometry/rgf_cache.py` | New. Teacher cache (VGGT-1B or DA3-Giant) |
-| `scripts/geometry/rgf_trivial_floors.py` | New. Loss of trivial students on a cache |
+| `scripts/geometry/rgf_trivial_floors.py` | New. Loss of trivial students on a cache, with a `motion` row |
 | `scripts/geometry/plot_rgf_gae_overview.py` | draws `docs/rgf_gae_overview.png` and `.pdf` |
 | `openwam/dataloader/bases/lerobot_v3_reader.py` | `rgf_cache_dir`; samples carry `rgf_grid`, `rgf_pool` and their validity masks |
 | `openwam/model/architectures/dual_system/mot_driver.py` | the block loop also keeps the action hidden states |
-| `openwam/model/architectures/base.py` | `enable_rgf`, `_compute_rgf_loss`, heads kept out of the deploy checkpoint |
+| `openwam/model/architectures/base.py` | `enable_rgf`, `_compute_rgf_loss` (adds the motion term when `w_motion > 0`), heads kept out of the deploy checkpoint |
 | `openwam/train/...` | config wiring, LoRA treatment of the heads, logging, `rgf_projector_step_N` files |
 | `configs/train.yaml`, `configs/dataloader/yam.yaml`, `scripts/train_hang_ring.sh` | `training.rgf`, `rgf_cache_dir`, `RGF=1` |
-| `tests/test_rgf_align.py` | 9 tests |
+| `scripts/train_{hang_ring,insert_tube,put_cube_in_drawer,ranking_block_size,stack_blocks}.sh` | `RGF_MOTION`, `RGF_MOTION_WEIGHT` |
+| `tests/test_rgf_align.py` | 17 tests, 8 of them for the motion term |
 
 ## What has been checked
 

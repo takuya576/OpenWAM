@@ -1293,6 +1293,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
         if rgf is not None:
             cfg = self._rgf_cfg
             loss_rgf = cfg.w_intra * rgf["intra"] + cfg.w_cross * rgf["cross"] + cfg.w_temporal * rgf["temporal"]
+            if "motion" in rgf:  # extension: relations of adjacent-latent-frame differences (cfg.w_motion > 0)
+                loss_rgf = loss_rgf + cfg.w_motion * rgf["motion"]
             result["loss"] = result["loss"] + cfg.weight * loss_rgf
             result["loss_rgf"] = loss_rgf.detach()
             for name, value in rgf.items():
@@ -1413,7 +1415,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
         dt = heads.video[0].weight.dtype
         zv = heads.video(video.to(dt)).reshape(b, grid.shape[1], n_tok, -1)
         za = heads.action(action.to(dt))
-        return rgf_loss(
+        terms = rgf_loss(
             zv,
             grid,
             inputs.get("rgf_grid_valid"),
@@ -1423,6 +1425,21 @@ class BaseWAMArchitecture(ABC, nn.Module):
             view_token_indices(),
             beta=cfg.huber_beta,
         )
+        if cfg.w_motion > 0:
+            # Optional motion term (docs/rgf_baseline.md "Motion term"), next to the three terms above, which
+            # are computed exactly as without it. It differences the projections of two latent frames, so
+            # for it the video head is evaluated again in float32 (rgf_align.apply_head_fp32).
+            from openwam.model.rgf_align import apply_head_fp32, rgf_motion_loss
+
+            terms["motion"] = rgf_motion_loss(
+                apply_head_fp32(heads.video, video).reshape(b, grid.shape[1], n_tok, -1),
+                grid,
+                inputs.get("rgf_grid_valid"),
+                view_token_indices(),
+                beta=cfg.huber_beta,
+                center=cfg.motion_center,
+            )
+        return terms
 
     # --- WAM4D-style depth branch (training-only register tokens; docs/depth_branch.md) ---
 
