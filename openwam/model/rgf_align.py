@@ -17,7 +17,17 @@ Three relational terms on the hidden states after ``layer`` blocks of BOTH exper
 Each matrix pair is compared element-wise with a Huber (smooth-L1, beta=1) loss averaged over the
 valid entries; the terms are averaged over views / view pairs, latent frames and samples, and
 
-    L = L_vFM + L_aFM + weight * (w_intra * L_intra + w_cross * L_cross + w_temporal * L_temporal).
+    L = L_vFM + L_aFM + weight * (w_intra * L_intra + w_cross * L_cross + w_temporal * L_temporal
+                                  + w_motion * L_motion).
+
+Extension, not in the paper (``w_motion``, off by default; docs/rgf_baseline.md, "Motion term"):
+
+* motion        for every pair of adjacent latent frames t -> t+1 and camera view v: the cosine relation
+                matrix of the token-wise DIFFERENCES of the unit-normalised projected video tokens vs that
+                of the teacher's differences, diagonal excluded (:func:`rgf_motion_loss`). The idea of
+                aligning frame differences is 4D-WAM's Motion Alignment (arXiv 2608.08023), here in RGF's
+                relational form. ``w_intra = w_cross = 0`` with ``w_motion = 1`` replaces the per-frame
+                video terms by it.
 
 Pieces
 ------
@@ -85,6 +95,8 @@ class RGFConfig:
     w_intra: float = 1.0
     w_cross: float = 1.0
     w_temporal: float = 1.0
+    w_motion: float = 0.0  # motion term (adjacent-latent-frame differences); 0 = off, i.e. the paper's RGF
+    motion_center: bool = True  # motion term: subtract each view's mean difference (common-mode drift)
     proj_dim: int = 2048  # output width of g_vid and g_act (paper: 2048)
     hidden_dim: int = 2048  # hidden width of the two-layer heads
     huber_beta: float = 1.0
@@ -98,8 +110,11 @@ class RGFConfig:
         cfg = cls(**{k: type(getattr(d, k))(node.get(k, getattr(d, k))) for k in d.__dataclass_fields__})
         if cfg.layer < 1:
             raise ValueError("training.rgf.layer counts blocks from 1")
-        if cfg.weight <= 0 or min(cfg.w_intra, cfg.w_cross, cfg.w_temporal) < 0:
+        terms = (cfg.w_intra, cfg.w_cross, cfg.w_temporal, cfg.w_motion)
+        if cfg.weight <= 0 or min(terms) < 0:
             raise ValueError("training.rgf: weight must be > 0 and the term weights >= 0")
+        if max(terms) <= 0:
+            raise ValueError("training.rgf: every term weight is 0")
         return cfg
 
 
@@ -237,6 +252,87 @@ def rgf_loss(
     per, has = _masked_mean(huber(_relation(action_feat), _relation(s)), mask)  # (B,)
     l_temporal = _valid_mean(per, has)
     return {"intra": l_intra, "cross": l_cross, "temporal": l_temporal}
+
+
+MOTION_EPS = 1e-4  # norm floor of a difference of unit vectors (range 0..2); bounds the gradient of its direction
+
+
+def apply_head_fp32(head: nn.Sequential, x: Tensor) -> Tensor:
+    """Run a projection head in float32 whatever its parameter dtype (bf16 under mixed precision).
+
+    The motion term subtracts the projections of the same token at two latent frames. A bf16 output keeps
+    8 significant bits (0.4% per element), which is a visible share of a frame-to-frame difference, so the
+    head is evaluated in float32 from the (bf16-valued) weights and hidden states. Gradients reach the
+    parameters through the casts.
+    """
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        y = x.float()
+        for m in head:
+            if isinstance(m, nn.Linear):
+                y = F.linear(y, m.weight.float(), None if m.bias is None else m.bias.float())
+            else:
+                y = m(y)
+        return y
+
+
+def _delta_relation(x: Tensor, center: bool = True) -> Tensor:
+    """Cosine relations of adjacent-frame differences: (..., F, N, D) -> (..., F-1, N, N), float32.
+
+    Tokens are L2-normalised first (as in :func:`_relation`, only directions count), then differenced at
+    the same token position between frame t+1 and frame t. With ``center`` the mean difference of the N
+    tokens is removed: a shift common to a whole view between two frames (the single-frame teacher's
+    scale drift; in the student the offset between the clean first frame and the noised ones) is not motion
+    structure, and would otherwise add the same direction to every row.
+    """
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        xn = F.normalize(x.float(), dim=-1)
+        d = xn[..., 1:, :, :] - xn[..., :-1, :, :]
+        if center:
+            d = d - d.mean(dim=-2, keepdim=True)
+        dn = F.normalize(d, dim=-1, eps=MOTION_EPS)
+        return dn @ dn.transpose(-1, -2)
+
+
+def rgf_motion_loss(
+    video_feat: Tensor,
+    video_target: Tensor,
+    video_valid: Optional[Tensor],
+    view_index: Sequence[Tensor],
+    beta: float = 1.0,
+    center: bool = True,
+) -> Tensor:
+    """Motion term: RGF's intra-view relation matching on adjacent-latent-frame differences.
+
+    video_feat    (B, F, N, P)   projected video tokens of F >= 2 latent frames (float32 advised, see
+                                 :func:`apply_head_fp32`)
+    video_target  (B, F, N, D)   teacher patches on the same grid
+    video_valid   (B, F) bool    a frame pair counts only if both of its frames are valid
+    view_index    V tensors of flat token indices (one per camera view)
+
+    Per view and frame pair, the off-diagonal entries of the two difference-relation matrices
+    (:func:`_delta_relation`) are compared with a Huber loss and averaged; then the mean over views, valid
+    frame pairs and samples. There is no cross-view counterpart: each view is differenced in its own
+    features, and for the per-view GAE teacher the relations between two views' differences are at the
+    level of random vectors (docs/rgf_baseline.md).
+    """
+    if video_feat.shape[1] < 2:
+        raise ValueError(f"rgf_motion_loss needs at least 2 latent frames, got {video_feat.shape[1]}")
+    if video_feat.shape[:3] != video_target.shape[:3]:
+        raise ValueError(f"rgf_motion_loss: features {tuple(video_feat.shape)} vs target {tuple(video_target.shape)}")
+    dev = video_feat.device
+    per_view = []
+    for ix in view_index:
+        ix = ix.to(dev)
+        rs = _delta_relation(video_feat[:, :, ix], center)  # (B, F-1, n, n)
+        rg = _delta_relation(video_target[:, :, ix], center)
+        off = ~torch.eye(ix.numel(), dtype=torch.bool, device=dev)
+        per, _ = _masked_mean(F.smooth_l1_loss(rs, rg, reduction="none", beta=beta), off)  # (B, F-1)
+        per_view.append(per)
+    pair_valid = None
+    if video_valid is not None:
+        vv = video_valid.to(device=dev, dtype=torch.bool)
+        pair_valid = vv[:, 1:] & vv[:, :-1]
+    return _valid_mean(torch.stack(per_view, 0).mean(0), pair_valid)
 
 
 def exclude_rgf_from_state_dict(state_dict: dict) -> dict:

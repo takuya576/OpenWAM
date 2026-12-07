@@ -27,6 +27,11 @@
 # caches default to assets/gae_cache/ranking_block_size and assets/rgf_cache/ranking_block_size_<teacher>
 # (scripts/geometry/gae_cache.py, rgf_cache.py). RUN_SUFFIX is appended to the run name as given.
 #
+# RGF_MOTION=1 (with RGF=1; docs/rgf_baseline.md "Motion term") adds the motion term to RGF: the relations of
+# the differences between adjacent latent frames are matched to the teacher's, on the same cache. Weight
+# RGF_MOTION_WEIGHT (default 1.0), run-name suffix _motion. RGF_MOTION=only trains it instead of the per-frame
+# video terms (w_intra = w_cross = 0; suffix _motiononly). Unset or 0 = RGF as before.
+#
 # DATASET_DIR is the dataset (default assets/datasets/ranking_block_size of this checkout).
 #
 # OPENWAM_DS_HOOK_COUNT_CACHE defaults to 1 here (openwam/train/utils/runtime_tuning.py): without it
@@ -111,6 +116,28 @@ if [[ "${RGF:-0}" == "1" ]]; then
     )
     run_name+="_rgf${RGF_LAYER:-15}"
     if [[ "${RGF_TEACHER}" != "da3" ]]; then run_name+="${RGF_TEACHER}"; fi
+    case "${RGF_MOTION:-0}" in
+        0) ;;
+        1 | add)
+            rgf_args+=("training.rgf.w_motion=${RGF_MOTION_WEIGHT:-1.0}")
+            run_name+="_motion"
+            ;;
+        only)
+            rgf_args+=(
+                "training.rgf.w_motion=${RGF_MOTION_WEIGHT:-1.0}"
+                training.rgf.w_intra=0.0
+                training.rgf.w_cross=0.0
+            )
+            run_name+="_motiononly"
+            ;;
+        *)
+            echo "RGF_MOTION=${RGF_MOTION}: expected 0, 1 or only" >&2
+            exit 1
+            ;;
+    esac
+elif [[ "${RGF_MOTION:-0}" != "0" ]]; then
+    echo "RGF_MOTION needs RGF=1" >&2
+    exit 1
 fi
 run_name+="${RUN_SUFFIX:-}"
 

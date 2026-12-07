@@ -91,6 +91,13 @@ training:
     w_intra: 1.0                  # term weights (paper: equal)
     w_cross: 1.0
     w_temporal: 1.0
+    # Optional motion term, not in the paper (docs/rgf_baseline.md "Motion term"): per view, the relation matrix of
+    # the token-wise differences between adjacent latent frames is matched to the teacher's, on the same cache.
+    # 0 = off: RGF exactly as before. > 0 adds it to the three terms above (task scripts: RGF_MOTION=1). To align the
+    # differences INSTEAD of the per-frame features also set w_intra=0 w_cross=0 (RGF_MOTION=only); a term with
+    # weight 0 is still logged (train/loss_rgf_<term>) but gives no gradient.
+    w_motion: 0.0
+    motion_center: true           # remove each view's mean difference (common-mode drift) before the relations
     proj_dim: 2048                # g_vid 3072->2048, g_act 1024->2048 (paper)
     hidden_dim: 2048              # hidden width of the two-layer heads
     huber_beta: 1.0               # smooth-L1 beta (paper: 1)
