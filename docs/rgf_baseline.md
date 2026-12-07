@@ -4,6 +4,11 @@ A re-implementation of *Relational Geometry Forcing for World Action Models* (ar
 Section 3.2 and Appendix A.2) for OpenWAM. It is a training-only auxiliary loss used as a published
 baseline next to our pointwise GAE alignment (`docs/gae_alignment.md`). Nothing changes at deployment.
 
+![Architecture of RGF with the GAE teacher](rgf_gae_overview.png)
+
+The figure shows the run with the GAE teacher; with VGGT or DA3 only the teacher and the width of its
+features change. `rgf_gae_overview.pdf` is the same figure as vector graphics.
+
 ## What the loss does
 
 After block 15 of **both** experts (video DiT and action DiT), the hidden states pass through two small
@@ -97,6 +102,7 @@ Cache size for `hang_ring`: `(T, 120, D)` + `(T, 3, D)` float16 per episode, D =
 | `openwam/model/rgf_align.py` | New. Config, cache reader, heads, the three terms |
 | `scripts/geometry/rgf_cache.py` | New. Teacher cache (VGGT-1B or DA3-Giant) |
 | `scripts/geometry/rgf_trivial_floors.py` | New. Loss of trivial students on a cache |
+| `scripts/geometry/plot_rgf_gae_overview.py` | draws `docs/rgf_gae_overview.png` and `.pdf` |
 | `openwam/dataloader/bases/lerobot_v3_reader.py` | `rgf_cache_dir`; samples carry `rgf_grid`, `rgf_pool` and their validity masks |
 | `openwam/model/architectures/dual_system/mot_driver.py` | the block loop also keeps the action hidden states |
 | `openwam/model/architectures/base.py` | `enable_rgf`, `_compute_rgf_loss`, heads kept out of the deploy checkpoint |

@@ -262,10 +262,26 @@ def save_weights(accelerator, architecture, output_path: str, global_step: int, 
             logger.info(msg)
         tqdm.write(msg)
 
+    # Depth branch (training.depth_branch): same treatment for the registers, depth blocks and readout.
+    if getattr(model, "depth_branch", None) is not None:
+        from openwam.model.depth_branch import depth_branch_path, save_depth_branch
+
+        branch_path = depth_branch_path(output_path, global_step)
+        try:
+            n = save_depth_branch(branch_path, state_dict, model, global_step)
+        except Exception as e:  # analysis artifact only: never stop training over it
+            msg = f"[checkpoint] FAILED to save the depth branch to {branch_path}: {type(e).__name__}: {e}"
+            logger.error(msg)
+        else:
+            msg = f"[checkpoint] Saved depth branch ({n} tensors, not loaded at deploy): {branch_path}"
+            logger.info(msg)
+        tqdm.write(msg)
+
 
 def _remove_orphan_projectors(output_dir: str) -> None:
-    """Delete ``gae_projector_step_N`` / ``rgf_projector_step_N`` files whose ``checkpoint_step_N.safetensors`` is gone."""
-    for prefix in ("gae_projector_step_", "rgf_projector_step_"):
+    """Delete ``gae_projector_step_N`` / ``rgf_projector_step_N`` / ``depth_branch_step_N`` files whose
+    ``checkpoint_step_N.safetensors`` is gone."""
+    for prefix in ("gae_projector_step_", "rgf_projector_step_", "depth_branch_step_"):
         for p in _glob.glob(os.path.join(output_dir, f"{prefix}*.safetensors")):
             n = step_num(p, prefix)
             if not os.path.isfile(os.path.join(output_dir, f"checkpoint_step_{n}.safetensors")):

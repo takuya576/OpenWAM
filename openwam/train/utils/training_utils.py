@@ -11,6 +11,10 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# ``loss_*`` keys of the architecture's loss dict that are logged next to video / action: the terms of
+# the RGF baseline (training.rgf) and of the depth branch (training.depth_branch).
+AUX_LOSS_PREFIXES = ("loss_rgf", "loss_depth")
+
 
 def cfg_get(cfg, key: str, default=None):
     """Read ``key`` from a dict or attr-style config, with default."""
@@ -161,7 +165,8 @@ def reduce_step_metrics(accelerator, losses: dict, grad_norm) -> dict:
     if "align" in losses:
         names.append("loss_align")
         values.append(_f(losses["align"]))
-    for key in sorted(k for k in losses if k.startswith("rgf")):  # RGF baseline terms (same keys on every rank)
+    # RGF baseline / depth branch terms (same keys on every rank)
+    for key in sorted(k for k in losses if f"loss_{k}".startswith(AUX_LOSS_PREFIXES)):
         names.append(f"loss_{key}")
         values.append(_f(losses[key]))
 

@@ -31,8 +31,16 @@
 # caches default to assets/gae_cache/put_cube_in_drawer and assets/rgf_cache/put_cube_in_drawer_<teacher>
 # (scripts/geometry/gae_cache.py, rgf_cache.py). RUN_SUFFIX is appended to the run name as given.
 #
-# Checkpoints: outputs/openwam_checkpoints/put_cube_in_drawer_n50[_delta][_lora][_gae...|_rgf...]/<launch time>/
-# wandb run:   put_cube_in_drawer_n50[_delta][_lora][_gae...|_rgf...]_<launch time>
+# DEPTH_BRANCH=1 adds the WAM4D-style depth branch (docs/depth_branch.md): training-only register
+# tokens that read the video tokens of their frame and predict its GAE latent. It uses the GAE
+# cache (GAE_CACHE, as above) and cannot be combined with GAE_ALIGN=1 or RGF=1. DEPTH_LAYERS
+# (default "12,14,16,18"), DEPTH_WEIGHT (1.0), DEPTH_LOSS (smooth_l1) and DEPTH_REG_ATTN (frame)
+# set training.depth_branch.*. DEPTH_READ_ACTION=1 lets the registers also read the action tokens.
+# Run-name suffix: _wam4d_vid (_wam4d_vidact with DEPTH_READ_ACTION=1), then one tag per
+# non-default setting (_l<layers>, _w<weight>, _<loss>, _regall).
+#
+# Checkpoints: outputs/openwam_checkpoints/put_cube_in_drawer_n50[_delta][_lora][_gae...|_rgf...|_wam4d_vid[act]...]/<launch time>/
+# wandb run:   put_cube_in_drawer_n50[_delta][_lora][_gae...|_rgf...|_wam4d_vid[act]...]_<launch time>
 #
 # Usage:
 #   bash scripts/train_put_cube_in_drawer.sh
@@ -109,6 +117,47 @@ if [[ "${RGF:-0}" == "1" ]]; then
     run_name+="_rgf${RGF_LAYER:-15}"
     if [[ "${RGF_TEACHER}" != "da3" ]]; then run_name+="${RGF_TEACHER}"; fi
 fi
+depth_args=()
+if [[ "${DEPTH_BRANCH:-0}" == "1" ]]; then
+    if [[ "${GAE_ALIGN:-0}" == "1" || "${RGF:-0}" == "1" ]]; then
+        echo "DEPTH_BRANCH=1 cannot be combined with GAE_ALIGN=1 or RGF=1" >&2
+        exit 1
+    fi
+    GAE_CACHE="${GAE_CACHE:-$PWD/assets/gae_cache/put_cube_in_drawer}"
+    if [[ ! -f "${GAE_CACHE}/meta.json" ]]; then
+        echo "DEPTH_BRANCH=1: no GAE cache at ${GAE_CACHE} (run scripts/geometry/gae_cache.py first)" >&2
+        exit 1
+    fi
+    DEPTH_LAYERS="${DEPTH_LAYERS:-12,14,16,18}"
+    DEPTH_WEIGHT="${DEPTH_WEIGHT:-1.0}"
+    DEPTH_LOSS="${DEPTH_LOSS:-smooth_l1}"
+    DEPTH_REG_ATTN="${DEPTH_REG_ATTN:-frame}"
+    DEPTH_READ_ACTION="${DEPTH_READ_ACTION:-0}"
+    if [[ "${DEPTH_READ_ACTION}" != "0" && "${DEPTH_READ_ACTION}" != "1" ]]; then
+        echo "DEPTH_READ_ACTION must be 0 or 1, got ${DEPTH_READ_ACTION}" >&2
+        exit 1
+    fi
+    depth_read_action=false
+    depth_tag=_wam4d_vid
+    if [[ "${DEPTH_READ_ACTION}" == "1" ]]; then
+        depth_read_action=true
+        depth_tag=_wam4d_vidact
+    fi
+    depth_args=(
+        training.depth_branch.enabled=true
+        "training.depth_branch.layers=[${DEPTH_LAYERS}]"
+        "training.depth_branch.weight=${DEPTH_WEIGHT}"
+        "training.depth_branch.loss=${DEPTH_LOSS}"
+        "training.depth_branch.register_attention=${DEPTH_REG_ATTN}"
+        "training.depth_branch.read_action=${depth_read_action}"
+        "dataloader.gae_cache_dir=${GAE_CACHE}"
+    )
+    run_name+="${depth_tag}"
+    if [[ "${DEPTH_LAYERS}" != "12,14,16,18" ]]; then run_name+="_l${DEPTH_LAYERS//,/-}"; fi
+    if [[ "${DEPTH_WEIGHT}" != "1.0" ]]; then run_name+="_w${DEPTH_WEIGHT}"; fi
+    if [[ "${DEPTH_LOSS}" != "smooth_l1" ]]; then run_name+="_${DEPTH_LOSS}"; fi
+    if [[ "${DEPTH_REG_ATTN}" != "frame" ]]; then run_name+="_reg${DEPTH_REG_ATTN}"; fi
+fi
 run_name+="${RUN_SUFFIX:-}"
 
 if [[ "${WAIT_FOR_GPUS:-0}" == "1" ]]; then
@@ -142,4 +191,5 @@ bash scripts/train.sh \
     ${lora_args[@]+"${lora_args[@]}"} \
     ${gae_args[@]+"${gae_args[@]}"} \
     ${rgf_args[@]+"${rgf_args[@]}"} \
+    ${depth_args[@]+"${depth_args[@]}"} \
     "$@"

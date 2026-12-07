@@ -716,6 +716,9 @@ class BaseWAMArchitecture(ABC, nn.Module):
         from openwam.model.rgf_align import exclude_rgf_from_state_dict
 
         state_dict = exclude_rgf_from_state_dict(state_dict)
+        from openwam.model.depth_branch import exclude_depth_branch_from_state_dict
+
+        state_dict = exclude_depth_branch_from_state_dict(state_dict)
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         save_file(state_dict, path)
 
@@ -1100,8 +1103,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
             ]
             inputs["video_is_pad"] = _h2d(torch.stack(latent_masks, dim=0), _device)
 
-        # GAE alignment targets (training.gae_align): present only when the dataset was
-        # built with ``gae_cache_dir``. Loss-side only, popped before the forward pass.
+        # GAE targets (training.gae_align, training.depth_branch): present only when the dataset
+        # was built with ``gae_cache_dir``. Loss-side only, popped before the forward pass.
         gae_targets = [sample.get("gae_target") for sample in samples]
         if all(g is not None for g in gae_targets):
             inputs["gae_target"] = _h2d(torch.stack(gae_targets, dim=0), _device)
@@ -1248,6 +1251,10 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 raise NotImplementedError("training.gae_align needs the joint video-action forward (lambda_action > 0)")
             if getattr(self, "_rgf_cfg", None) is not None:
                 raise NotImplementedError("training.rgf needs the joint video-action forward (lambda_action > 0)")
+            if getattr(self, "_depth_branch_cfg", None) is not None:
+                raise NotImplementedError(
+                    "training.depth_branch needs the joint video-action forward (lambda_action > 0)"
+                )
             return {
                 "loss": lambda_video * loss_video,
                 "loss_video": lambda_video * loss_video.detach(),
@@ -1290,6 +1297,13 @@ class BaseWAMArchitecture(ABC, nn.Module):
             result["loss_rgf"] = loss_rgf.detach()
             for name, value in rgf.items():
                 result[f"loss_rgf_{name}"] = value.detach()
+
+        # --- WAM4D-style depth branch (training.depth_branch; logged unweighted) ---
+        depth = self._compute_depth_branch_loss(inputs, use_checkpoint=bool(use_grad_ckpt))
+        if depth is not None:
+            result["loss"] = result["loss"] + self._depth_branch_cfg.weight * depth["loss"]
+            result["loss_depth"] = depth["loss"].detach()
+            result["loss_depth_cos"] = depth["cos"].detach()
 
         return result
 
@@ -1409,6 +1423,76 @@ class BaseWAMArchitecture(ABC, nn.Module):
             view_token_indices(),
             beta=cfg.huber_beta,
         )
+
+    # --- WAM4D-style depth branch (training-only register tokens; docs/depth_branch.md) ---
+
+    def enable_depth_branch(self, cfg) -> None:
+        """Create the training-only register branch and switch on hidden-state capture.
+
+        Same placement as :meth:`enable_gae_align`: after the checkpoint load, before LoRA /
+        optimizer / ``accelerator.prepare``. The branch only reads the captured video hidden
+        states (and, with ``cfg.read_action``, the captured action tokens), so the forward pass
+        of the model is unchanged.
+        """
+        from openwam.model.depth_branch import DepthBranch
+
+        if getattr(self, "_gae_align_cfg", None) is not None or getattr(self, "_rgf_cfg", None) is not None:
+            raise ValueError("training.depth_branch cannot be enabled together with training.gae_align or training.rgf")
+        build = getattr(self, "build_mot_driver", None)
+        driver = getattr(self, "_mot_driver", None) or (build() if build is not None else None)
+        if driver is None:
+            raise NotImplementedError(
+                f"training.depth_branch is implemented for the joint self-attention block loop only, "
+                f"not {type(self).__name__}"
+            )
+        if max(cfg.layers) > driver.num_layers:
+            raise ValueError(
+                f"training.depth_branch.layers={list(cfg.layers)} but the DiT has {driver.num_layers} blocks"
+            )
+        self.depth_branch = DepthBranch(
+            video_dim=int(self.video_backbone.dim),
+            num_heads=int(driver.num_heads),
+            head_dim=int(driver.head_dim),
+            cfg=cfg,
+            frames_per_latent=int(self.video_backbone.temporal_compression),
+            action_dim=int(self.action_backbone.dim) if cfg.read_action else None,
+        ).to(device=self.device, dtype=self.dtype)
+        driver.capture_layers = tuple(int(layer) for layer in cfg.layers)
+        self._depth_branch_cfg = cfg
+
+    def _compute_depth_branch_loss(self, inputs, use_checkpoint: bool = False):
+        """``{"loss", "cos"}`` of the last forward pass, or None when the feature is off / the batch has no targets."""
+        cfg = getattr(self, "_depth_branch_cfg", None)
+        target = inputs.get("gae_target")
+        if cfg is None or target is None:
+            return None
+        from openwam.model.depth_branch import depth_branch_loss
+
+        branch = self.depth_branch
+        captured = getattr(self._mot_driver, "captured", {})
+        n_tok = branch.grid[0] * branch.grid[1]
+        # Latent frame 0 is the clean first frame; the registers cover the future video frames only.
+        n_latent = target.shape[1] // branch.frames_per_latent
+        levels = []
+        for layer in cfg.layers:
+            hidden = captured.get(layer)
+            if hidden is None:
+                raise RuntimeError(f"depth_branch: hidden states after block {layer} were not captured")
+            tokens = hidden.reshape(hidden.shape[0], -1, n_tok, hidden.shape[-1])
+            if n_latent < 1 or n_latent * branch.frames_per_latent != target.shape[1] or tokens.shape[1] <= n_latent:
+                raise RuntimeError(
+                    f"depth_branch: {tokens.shape[1]} latent frames vs {target.shape[1]} target frames "
+                    f"({branch.frames_per_latent} video frames per latent frame)"
+                )
+            levels.append(tokens[:, -n_latent:])
+        action_levels = None
+        if cfg.read_action:
+            captured_action = getattr(self._mot_driver, "captured_action", {})
+            action_levels = [captured_action.get(layer) for layer in cfg.layers]
+            if any(a is None for a in action_levels):
+                raise RuntimeError("depth_branch: action tokens after the read layers were not captured")
+        pred = branch(levels, action_levels, use_checkpoint=use_checkpoint)
+        return depth_branch_loss(pred, target, inputs.get("gae_valid"), cfg.loss, cfg.beta)
 
     def _compute_video_loss(self, noise_pred, target, timestep_ids, inputs, device):
         """Per-sample weighted video MSE loss."""

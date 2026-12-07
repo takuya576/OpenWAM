@@ -47,6 +47,7 @@ from openwam.train.utils.optimizer_groups import build_trainable_parameters
 from openwam.train.utils.runtime_tuning import maybe_freeze_gc
 from openwam.train.utils.seeding import per_step_seed, seed_process, wire_sampler_seed
 from openwam.train.utils.training_utils import (
+    AUX_LOSS_PREFIXES,
     build_constant_scheduler,
     build_cosine_scheduler,
     cfg_get,
@@ -208,6 +209,27 @@ class OpenWAMTrainer:
 
                 self._lora_cfg = dataclasses.replace(
                     self._lora_cfg, full_train=tuple(self._lora_cfg.full_train) + ("rgf_projector",)
+                )
+
+        # --- WAM4D-style depth branch (training.depth_branch; docs/depth_branch.md): training-only
+        # register tokens that read the video tokens and predict the cached GAE latents. Same
+        # placement and LoRA treatment as the projectors above.
+        from openwam.model.depth_branch import DepthBranchConfig
+
+        self._depth_branch_cfg = DepthBranchConfig.from_training_cfg(t)
+        if self._depth_branch_cfg is not None:
+            if not cfg.dataloader.get("gae_cache_dir", None):
+                raise ValueError(
+                    "training.depth_branch.enabled=true needs dataloader.gae_cache_dir (scripts/geometry/gae_cache.py)"
+                )
+            self.architecture.enable_depth_branch(self._depth_branch_cfg)
+            n_params = sum(p.numel() for p in self.architecture.depth_branch.parameters())
+            logger.info("Depth branch: %s (%.1fM parameters)", self._depth_branch_cfg, n_params / 1e6)
+            if self._lora_cfg is not None and "depth_branch" not in self._lora_cfg.full_train:
+                import dataclasses
+
+                self._lora_cfg = dataclasses.replace(
+                    self._lora_cfg, full_train=tuple(self._lora_cfg.full_train) + ("depth_branch",)
                 )
 
         if self._lora_cfg is not None:
@@ -662,8 +684,8 @@ class OpenWAMTrainer:
         }
         if "loss_align" in result:
             losses["align"] = result["loss_align"]
-        for key in sorted(result):  # auxiliary terms (e.g. the RGF baseline's loss_rgf, loss_rgf_intra, ...)
-            if key.startswith("loss_rgf"):
+        for key in sorted(result):  # auxiliary terms (the RGF baseline's loss_rgf*, the depth branch's loss_depth*)
+            if key.startswith(AUX_LOSS_PREFIXES):
                 losses[key[len("loss_") :]] = result[key]
         return losses
 
@@ -687,7 +709,7 @@ class OpenWAMTrainer:
         labels = [("action", "loss_action")]
         if "loss_align" in metrics:
             labels.append(("align", "loss_align"))
-        labels += [(key[len("loss_") :], key) for key in sorted(metrics) if key.startswith("loss_rgf")]
+        labels += [(key[len("loss_") :], key) for key in sorted(metrics) if key.startswith(AUX_LOSS_PREFIXES)]
         loss_total = metrics["loss_total"]
         loss_video = metrics["loss_video"]
         grad_norm = metrics["grad_norm"]

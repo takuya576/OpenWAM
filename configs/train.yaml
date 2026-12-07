@@ -95,6 +95,24 @@ training:
     hidden_dim: 2048              # hidden width of the two-layer heads
     huber_beta: 1.0               # smooth-L1 beta (paper: 1)
 
+  # --- WAM4D-style depth branch (training-only; docs/depth_branch.md, openwam/model/depth_branch.py) ---
+  # Adaptation of the spatial register tokens of WAM4D (arXiv 2606.14048): one 12x10 register grid per future
+  # video frame (960 tokens). After each of `layers` DiT blocks a depth block lets the registers of a frame attend
+  # to the video tokens of the latent frame that holds it; a small head predicts that frame's GAE latent.
+  # Nothing attends to the registers, and the branch is dropped at deployment. Needs
+  # dataloader.gae_cache_dir (scripts/geometry/gae_cache.py). Exclusive with gae_align and rgf.
+  depth_branch:
+    enabled: false
+    layers: [12, 14, 16, 18]      # a depth block after this many of the 30 DiT blocks (paper: 12, 14, 16, 18)
+    weight: 1.0                   # lambda_depth (paper: 1)
+    loss: smooth_l1               # smooth_l1 (paper) | mse | cosine | cosine_mse  (on GAE's standardized latent)
+    beta: 1.0                     # smooth-L1 beta
+    dim: 1024                     # register width (the action expert's width)
+    ffn_dim: 4096                 # depth-block FFN width
+    head_hidden_dim: 2048         # width of the GAE readout head
+    register_attention: frame     # frame: registers see the registers of their own frame | all: every register (paper)
+    read_action: false            # true: the registers also attend to the action tokens of the chunk (not in the paper)
+
   # --- Flow matching timestep range ---
   max_timestep_boundary: 1.0      # Upper bound (fraction of total timesteps)
   min_timestep_boundary: 0.0      # Lower bound (fraction of total timesteps)
