@@ -9,7 +9,7 @@
 # joints as delta actions (DELTA=0 trains absolute joints). The step budget is
 # scaled to the same number of epochs: hang_ring's 50 train episodes hold 15548
 # windows and train for 640 optimizer steps (10.54 epochs); the 50 here hold
-# 24578 windows, so the budget is 8096 micro-steps = 1012 optimizer steps
+# 24590 windows, so the budget is 8096 micro-steps = 1012 optimizer steps
 # (10.54 epochs). Checkpoints land every 2024 micro-steps = 253 optimizer steps
 # (2.64 epochs apart, as hang_ring's).
 #
